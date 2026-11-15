@@ -80,7 +80,28 @@ function matchesKeyword(mosque, tokens) {
 }
 
 // ── Google Places ────────────────────────────────────────────────────────────
-function googlePlaceToMosque(place) {
+// Two flavours exist and a key may have either one:
+//  • Places API (New) — places.googleapis.com. The only one Google enables for
+//    Cloud projects created after March 2025.
+//  • Places API (legacy) — maps.googleapis.com/maps/api/place. Older projects.
+// We try New first, fall back to legacy, and remember whichever answered.
+const PLACES_NEW_URL = 'https://places.googleapis.com/v1';
+// Only "Pro" fields: asking for rating etc. bills the pricier Enterprise SKU,
+// and the app doesn't show a masjid's rating anyway.
+const PLACES_NEW_FIELD_MASK = ['id', 'displayName', 'shortFormattedAddress', 'formattedAddress', 'location', 'photos']
+  .map((f) => `places.${f}`).join(',');
+// searchNearby needs a circle; with rankPreference=DISTANCE it returns the
+// nearest 20 mosques inside it.
+const PLACES_NEW_NEARBY_RADIUS_M = 20000;
+const GOOGLE_TIMEOUT_MS = 5000;
+
+let googleApiFlavour = null; // 'new' | 'legacy' | null (not known yet)
+
+const textQueryFor = (keyword) => (/masjid|mosque|مسجد/i.test(keyword) ? keyword : `${keyword} masjid`);
+
+// SECURITY: photos are proxied through our own endpoint — the Google API key
+// is NEVER sent to the client.
+function legacyPlaceToMosque(place) {
   return {
     id: place.place_id,
     name: place.name,
@@ -88,14 +109,79 @@ function googlePlaceToMosque(place) {
     lat: place.geometry.location.lat,
     lng: place.geometry.location.lng,
     rating: place.rating || 0,
-    // SECURITY: photo reference is proxied through our own endpoint —
-    // the Google API key is NEVER sent to the client.
     photoUrl: place.photos?.length
       ? `/api/mosques/proxy-photo?ref=${encodeURIComponent(place.photos[0].photo_reference)}`
       : null,
     isGoogle: true,
     source: 'google',
   };
+}
+
+function newPlaceToMosque(place) {
+  return {
+    id: place.id, // same ids as the legacy API's place_id
+    name: place.displayName?.text || 'Masjid',
+    address: place.shortFormattedAddress || place.formattedAddress || '',
+    lat: place.location.latitude,
+    lng: place.location.longitude,
+    rating: 0,
+    photoUrl: place.photos?.length
+      ? `/api/mosques/proxy-photo?name=${encodeURIComponent(place.photos[0].name)}`
+      : null,
+    isGoogle: true,
+    source: 'google',
+  };
+}
+
+// Each returns { ok: true, mosques } or { ok: false, hard, reason }. `hard`
+// means the key can't use this API right now (not enabled, billing off,
+// quota) as opposed to a network blip.
+async function searchPlacesNew(cell, keyword, key) {
+  const headers = { 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': PLACES_NEW_FIELD_MASK, 'Content-Type': 'application/json' };
+  const center = { latitude: cell.lat, longitude: cell.lng };
+  const request = keyword
+    ? axios.post(`${PLACES_NEW_URL}/places:searchText`, {
+      textQuery: textQueryFor(keyword),
+      includedType: 'mosque',
+      strictTypeFiltering: true,
+      pageSize: 20,
+      locationBias: { circle: { center, radius: GOOGLE_TEXT_SEARCH_RADIUS_M } },
+    }, { headers, timeout: GOOGLE_TIMEOUT_MS, validateStatus: () => true })
+    : axios.post(`${PLACES_NEW_URL}/places:searchNearby`, {
+      includedTypes: ['mosque'],
+      maxResultCount: 20,
+      rankPreference: 'DISTANCE',
+      locationRestriction: { circle: { center, radius: PLACES_NEW_NEARBY_RADIUS_M } },
+    }, { headers, timeout: GOOGLE_TIMEOUT_MS, validateStatus: () => true });
+
+  const { status, data } = await request;
+  if (status === 200) {
+    return { ok: true, mosques: (data?.places || []).filter((p) => p.location).map(newPlaceToMosque) };
+  }
+  const err = data?.error || {};
+  return { ok: false, hard: [400, 401, 403, 429].includes(status), reason: `${status} ${err.status || ''} ${err.message || ''}`.trim() };
+}
+
+async function searchPlacesLegacy(cell, keyword, key) {
+  const { data } = keyword
+    // Text Search matches names far better than Nearby Search's keyword
+    // filter, and also understands "<name> <area>" queries.
+    ? await axios.get('https://maps.googleapis.com/maps/api/place/textsearch/json', {
+      params: { query: textQueryFor(keyword), location: `${cell.lat},${cell.lng}`, radius: GOOGLE_TEXT_SEARCH_RADIUS_M, type: 'mosque', key },
+      timeout: GOOGLE_TIMEOUT_MS,
+    })
+    // rankby=distance returns the 20 NEAREST mosques. A radius query ranks by
+    // "prominence", so a famous masjid 15 km away would beat the one next door.
+    : await axios.get('https://maps.googleapis.com/maps/api/place/nearbysearch/json', {
+      params: { location: `${cell.lat},${cell.lng}`, rankby: 'distance', type: 'mosque', key },
+      timeout: GOOGLE_TIMEOUT_MS,
+    });
+
+  const status = data?.status;
+  if (status === 'OK' || status === 'ZERO_RESULTS') {
+    return { ok: true, mosques: (data.results || []).filter((p) => p.geometry?.location).map(legacyPlaceToMosque) };
+  }
+  return { ok: false, hard: GOOGLE_HARD_FAILURES.has(status), reason: `${status} ${data?.error_message || ''}`.trim() };
 }
 
 // Resolves to an array (possibly empty) when Google answered, or null when
@@ -111,40 +197,32 @@ async function fetchGoogleMosques(lat, lng, keyword) {
   const cached = await cacheGet(cacheKey);
   if (cached) return cached;
 
-  try {
-    let response;
-    if (keyword) {
-      // Text Search matches names far better than Nearby Search's keyword
-      // filter, and also understands "<name> <area>" queries.
-      const query = /masjid|mosque|مسجد/i.test(keyword) ? keyword : `${keyword} masjid`;
-      response = await axios.get('https://maps.googleapis.com/maps/api/place/textsearch/json', {
-        params: { query, location: `${cell.lat},${cell.lng}`, radius: GOOGLE_TEXT_SEARCH_RADIUS_M, type: 'mosque', key },
-        timeout: 5000,
-      });
-    } else {
-      // rankby=distance returns the 20 NEAREST mosques. The old radius-based
-      // query ranked by "prominence", so a famous masjid 15 km away beat the
-      // small one around the corner.
-      response = await axios.get('https://maps.googleapis.com/maps/api/place/nearbysearch/json', {
-        params: { location: `${cell.lat},${cell.lng}`, rankby: 'distance', type: 'mosque', key },
-        timeout: 5000,
-      });
+  const flavours = googleApiFlavour ? [googleApiFlavour] : ['new', 'legacy'];
+  let allHard = true;
+  for (const flavour of flavours) {
+    let result;
+    try {
+      result = flavour === 'new'
+        ? await searchPlacesNew(cell, keyword, key)
+        : await searchPlacesLegacy(cell, keyword, key);
+    } catch (err) {
+      result = { ok: false, hard: false, reason: err.message };
     }
-
-    const { status, error_message: errorMessage, results } = response.data || {};
-    if (status === 'OK' || status === 'ZERO_RESULTS') {
-      const mosques = (results || []).filter((p) => p.geometry?.location).map(googlePlaceToMosque);
-      await cacheSet(cacheKey, mosques, GOOGLE_CACHE_TTL_SECONDS);
-      return mosques;
+    if (result.ok) {
+      googleApiFlavour = flavour;
+      await cacheSet(cacheKey, result.mosques, GOOGLE_CACHE_TTL_SECONDS);
+      return result.mosques;
     }
-
-    console.error('Google Places API Status:', status, errorMessage || '');
-    if (GOOGLE_HARD_FAILURES.has(status)) markSourceDown('google');
-    return null;
-  } catch (err) {
-    console.error('Google API Request Failed:', err.message);
-    return null;
+    console.error(`Google Places (${flavour}) failed:`, result.reason);
+    if (!result.hard) allHard = false;
   }
+
+  // Forget the remembered flavour so both are probed again next time (e.g.
+  // after billing or the other API gets enabled), and stop asking for a while
+  // if the key is simply not usable right now.
+  googleApiFlavour = null;
+  if (allHard) markSourceDown('google');
+  return null;
 }
 
 // ── OpenStreetMap (Overpass) ─────────────────────────────────────────────────
@@ -225,5 +303,5 @@ module.exports = {
   distanceMeters,
   keywordTokens,
   // exported for tests
-  _internal: { fetchGoogleMosques, fetchOsmMosques, osmElementToMosque, gridCell, matchesKeyword, sourceDownUntil },
+  _internal: { fetchGoogleMosques, fetchOsmMosques, osmElementToMosque, gridCell, matchesKeyword, sourceDownUntil, resetGoogleFlavour: () => { googleApiFlavour = null; } },
 };
