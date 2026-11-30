@@ -104,7 +104,13 @@ async function mergeExternalIntoDb(dbMosques, external) {
 
   for (const m of dbMosques) {
     const linkedId = m.googlePlaceId;
-    const linkedSource = !linkedId ? null : linkedId.startsWith('osm-') ? 'osm' : 'google';
+    // 'osm-…' = an OpenStreetMap place; 'map-…' = a spot the app's map gave no
+    // id for (keyed by position) — no source's id, so it is always matched by
+    // proximity + name; anything else is a Google place id.
+    const linkedSource = !linkedId ? null
+      : linkedId.startsWith('osm-') ? 'osm'
+      : linkedId.startsWith('map-') ? 'map'
+      : 'google';
     let match = linkedId ? external.mosques.find((e) => e.id === linkedId) : null;
 
     // A link to a place from THIS source is authoritative — never fuzzy-match an
@@ -114,8 +120,9 @@ async function mergeExternalIntoDb(dbMosques, external) {
     if (!match && linkedSource !== external.source) {
       match = external.mosques.find((e) => !consumedIds.has(e.id) && isSameMosque(m, e));
       // Backfill only Google ids so future requests match instantly by id. OSM
-      // matches are not stored: that would block linking to Google later.
-      if (match && !linkedId && match.source === 'google') {
+      // matches are not stored: that would block linking to Google later. A
+      // position-only 'map-…' key is replaced by the real Google id.
+      if (match && (!linkedId || linkedSource === 'map') && match.source === 'google') {
         m.googlePlaceId = match.id;
         backfills.push(
           Mosque.update({ googlePlaceId: match.id }, { where: { id: m.id } })
@@ -154,6 +161,9 @@ router.get('/', async (req, res) => {
       }
     }
     const hasLocation = latNum !== null;
+    // external=0: our own DB only (the app uses it to ask "is a saved masjid
+    // standing right here?" without a Google/OpenStreetMap search).
+    const includeExternal = req.query.external !== '0';
 
     const where = { isApproved: true };
     if (keyword) {
@@ -185,7 +195,7 @@ router.get('/', async (req, res) => {
     // DB and external lookups are independent — run them together.
     const [rows, external] = await Promise.all([
       dbQuery,
-      hasLocation ? findExternalMosques(latNum, lngNum, keyword) : { source: null, mosques: [] },
+      hasLocation && includeExternal ? findExternalMosques(latNum, lngNum, keyword) : { source: null, mosques: [] },
     ]);
 
     let mosques = rows.map((m) => m.toJSON());
@@ -210,14 +220,23 @@ router.get('/', async (req, res) => {
 
 // ── GET /api/mosques/proxy-photo ───────────────────────────────────────────────
 // Proxies Google Places photo requests so the API key stays server-side only.
+// ?name=places/<id>/photos/<ref>  → Places API (New)
+// ?ref=<photo_reference>          → legacy Places API (older cached results)
+const PLACES_NEW_PHOTO_NAME = /^places\/[A-Za-z0-9_-]+\/photos\/[A-Za-z0-9_-]+$/;
+
 router.get('/proxy-photo', async (req, res) => {
   try {
-    const { ref } = req.query;
-    if (!ref || !process.env.GOOGLE_MAPS_API_KEY) {
+    const { ref, name } = req.query;
+    const key = process.env.GOOGLE_MAPS_API_KEY;
+    const validName = typeof name === 'string' && PLACES_NEW_PHOTO_NAME.test(name);
+    const validRef = typeof ref === 'string' && ref.length > 0;
+    if (!key || (!validName && !validRef)) {
       return res.status(400).json({ message: 'Invalid photo reference' });
     }
 
-    const googleUrl = `https://maps.googleapis.com/maps/api/place/photo?maxwidth=400&photo_reference=${encodeURIComponent(ref)}&key=${process.env.GOOGLE_MAPS_API_KEY}`;
+    const googleUrl = validName
+      ? `https://places.googleapis.com/v1/${name}/media?maxWidthPx=400&key=${encodeURIComponent(key)}`
+      : `https://maps.googleapis.com/maps/api/place/photo?maxwidth=400&photo_reference=${encodeURIComponent(ref)}&key=${encodeURIComponent(key)}`;
     const response = await axios.get(googleUrl, { responseType: 'stream', timeout: 8000 });
 
     res.set('Content-Type', response.headers['content-type'] || 'image/jpeg');
