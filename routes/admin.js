@@ -433,6 +433,41 @@ router.post('/settings/hijri-adjustment', protect, admin, async (req, res) => {
   }
 });
 
+// GET which map the app draws ('osm' default, or 'google')
+router.get('/settings/map-provider', protect, admin, async (req, res) => {
+  try {
+    const setting = await Settings.findOne({ where: { key: 'map_provider' } });
+    res.json({ provider: setting?.value?.provider === 'google' ? 'google' : 'osm' });
+  } catch (err) {
+    console.error('GET map provider error:', err);
+    res.status(500).json({ message: 'Server Error' });
+  }
+});
+
+// POST switch the app's map between the free OpenStreetMap map and Google Maps
+router.post('/settings/map-provider', protect, admin, async (req, res) => {
+  try {
+    const { provider } = req.body || {};
+    if (provider !== 'osm' && provider !== 'google') {
+      return res.status(400).json({ message: "provider must be 'osm' or 'google'" });
+    }
+
+    let setting = await Settings.findOne({ where: { key: 'map_provider' } });
+    if (setting) {
+      setting.value = { provider };
+      setting.changed('value', true);
+      await setting.save();
+    } else {
+      setting = await Settings.create({ key: 'map_provider', value: { provider } });
+    }
+
+    res.json({ message: 'Map provider updated', provider });
+  } catch (err) {
+    console.error('POST map provider error:', err);
+    res.status(500).json({ message: 'Server Error' });
+  }
+});
+
 // POST apply default timings to a specific mosque
 router.post('/mosques/:id/apply-default-timings', protect, admin, async (req, res) => {
   try {

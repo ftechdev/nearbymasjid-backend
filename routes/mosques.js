@@ -104,7 +104,13 @@ async function mergeExternalIntoDb(dbMosques, external) {
 
   for (const m of dbMosques) {
     const linkedId = m.googlePlaceId;
-    const linkedSource = !linkedId ? null : linkedId.startsWith('osm-') ? 'osm' : 'google';
+    // 'osm-…' = an OpenStreetMap place; 'map-…' = a spot the app's map gave no
+    // id for (keyed by position) — no source's id, so it is always matched by
+    // proximity + name; anything else is a Google place id.
+    const linkedSource = !linkedId ? null
+      : linkedId.startsWith('osm-') ? 'osm'
+      : linkedId.startsWith('map-') ? 'map'
+      : 'google';
     let match = linkedId ? external.mosques.find((e) => e.id === linkedId) : null;
 
     // A link to a place from THIS source is authoritative — never fuzzy-match an
@@ -114,8 +120,9 @@ async function mergeExternalIntoDb(dbMosques, external) {
     if (!match && linkedSource !== external.source) {
       match = external.mosques.find((e) => !consumedIds.has(e.id) && isSameMosque(m, e));
       // Backfill only Google ids so future requests match instantly by id. OSM
-      // matches are not stored: that would block linking to Google later.
-      if (match && !linkedId && match.source === 'google') {
+      // matches are not stored: that would block linking to Google later. A
+      // position-only 'map-…' key is replaced by the real Google id.
+      if (match && (!linkedId || linkedSource === 'map') && match.source === 'google') {
         m.googlePlaceId = match.id;
         backfills.push(
           Mosque.update({ googlePlaceId: match.id }, { where: { id: m.id } })
@@ -154,6 +161,9 @@ router.get('/', async (req, res) => {
       }
     }
     const hasLocation = latNum !== null;
+    // external=0: our own DB only (the app uses it to ask "is a saved masjid
+    // standing right here?" without a Google/OpenStreetMap search).
+    const includeExternal = req.query.external !== '0';
 
     const where = { isApproved: true };
     if (keyword) {
@@ -185,7 +195,7 @@ router.get('/', async (req, res) => {
     // DB and external lookups are independent — run them together.
     const [rows, external] = await Promise.all([
       dbQuery,
-      hasLocation ? findExternalMosques(latNum, lngNum, keyword) : { source: null, mosques: [] },
+      hasLocation && includeExternal ? findExternalMosques(latNum, lngNum, keyword) : { source: null, mosques: [] },
     ]);
 
     let mosques = rows.map((m) => m.toJSON());

@@ -52,4 +52,17 @@ router.get('/hijri-adjustment', async (req, res) => {
   }
 });
 
+// GET which map the app draws: 'osm' (free OpenStreetMap map, no key — the
+// default) or 'google' (Google Maps, needs the Maps key). Admins switch it.
+router.get('/map-provider', async (req, res) => {
+  try {
+    const setting = await Settings.findOne({ where: { key: 'map_provider' } });
+    const provider = setting?.value?.provider;
+    res.json({ provider: provider === 'google' ? 'google' : 'osm' });
+  } catch (error) {
+    console.error('Error fetching map provider:', error);
+    res.json({ provider: 'osm' });
+  }
+});
+
 module.exports = router;
